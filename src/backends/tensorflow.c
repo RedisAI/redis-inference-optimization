@@ -239,6 +239,10 @@ static int RAI_TFParseGpuDeviceIndex(const char *device, long long *index) {
     if (device == NULL)
         return 0;
     for (const char *p = device; *p; ++p) {
+        // Only advance while at least 4 characters ("gpu:") remain, so the
+        // lookahead below never reads past the terminating null.
+        if (p[1] == '\0' || p[2] == '\0' || p[3] == '\0')
+            return 0;
         char c0 = (*p >= 'A' && *p <= 'Z') ? *p - 'A' + 'a' : *p;
         char c1 = (p[1] >= 'A' && p[1] <= 'Z') ? p[1] - 'A' + 'a' : p[1];
         char c2 = (p[2] >= 'A' && p[2] <= 'Z') ? p[2] - 'A' + 'a' : p[2];
@@ -518,6 +522,12 @@ cleanup:
         TF_DeleteStatus(status);
     if (sessionOptions)
         TF_DeleteSessionOptions(sessionOptions);
+    if (session) {
+        TF_Status *closeStatus = TF_NewStatus();
+        TF_CloseSession(session, closeStatus);
+        TF_DeleteSession(session, closeStatus);
+        TF_DeleteStatus(closeStatus);
+    }
     if (sessionStatus)
         TF_DeleteStatus(sessionStatus);
     return NULL;
