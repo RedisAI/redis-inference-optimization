@@ -379,20 +379,35 @@ RAI_Model *RAI_ModelCreateTF(RAI_Backend backend, const char *devicestr, RAI_Mod
     TF_Status *deviceListStatus = TF_NewStatus();
     TF_DeviceList *deviceList = TF_SessionListDevices(session, deviceListStatus);
     const int num_devices = TF_DeviceListCount(deviceList);
-    int foundNoGPU = 1;
+    int num_gpus = 0;
     for (int i = 0; i < num_devices; ++i) {
         const char *device_type = TF_DeviceListType(deviceList, i, deviceListStatus);
-        int cmp = strcmp(device_type, "GPU");
-        if (cmp == 0) {
-            foundNoGPU = 0;
-            break;
+        if (strcmp(device_type, "GPU") == 0) {
+            num_gpus++;
         }
     }
-    if (foundNoGPU == 1 && device == RAI_DEVICE_GPU) {
-        RAI_SetError(error, RAI_EMODELCREATE, "ERR GPU requested but TF couldn't find CUDA");
-        TF_DeleteDeviceList(deviceList);
-        TF_DeleteStatus(deviceListStatus);
-        goto cleanup;
+    if (device == RAI_DEVICE_GPU) {
+        if (num_gpus == 0) {
+            RAI_SetError(error, RAI_EMODELCREATE, "ERR GPU requested but TF couldn't find CUDA");
+            TF_DeleteDeviceList(deviceList);
+            TF_DeleteStatus(deviceListStatus);
+            goto cleanup;
+        }
+        // With visible_device_list removed from the session config, every
+        // session sees all GPUs of the process, so an out-of-range device
+        // index would only surface later (as a TF placement failure on the
+        // first AI.MODELEXECUTE). Reject it here, at model creation, with a
+        // message that names the actual problem.
+        if (deviceid >= 0 && deviceid >= num_gpus) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "ERR GPU device %lld requested but only %d GPU(s) are available",
+                     (long long)deviceid, num_gpus);
+            RAI_SetError(error, RAI_EMODELCREATE, msg);
+            TF_DeleteDeviceList(deviceList);
+            TF_DeleteStatus(deviceListStatus);
+            goto cleanup;
+        }
     }
     TF_DeleteDeviceList(deviceList);
     TF_DeleteStatus(deviceListStatus);
