@@ -230,6 +230,34 @@ TF_Tensor *RAI_TFTensorFromTensors(RAI_Tensor **tensors, size_t count) {
     return out;
 }
 
+// Parse the GPU index out of a TF device specification (e.g. "/GPU:1",
+// "/device:GPU:0", "/job:.../device:GPU:0"). TF1-era graphs may use the
+// lowercase "/gpu:0", so the match is case-insensitive. Returns 1 and sets
+// *index when a GPU index is present, 0 when the device names no GPU, and -1
+// when a GPU is named but the index is not a plain number.
+static int RAI_TFParseGpuDeviceIndex(const char *device, long long *index) {
+    if (device == NULL)
+        return 0;
+    for (const char *p = device; *p; ++p) {
+        char c0 = (*p >= 'A' && *p <= 'Z') ? *p - 'A' + 'a' : *p;
+        char c1 = (p[1] >= 'A' && p[1] <= 'Z') ? p[1] - 'A' + 'a' : p[1];
+        char c2 = (p[2] >= 'A' && p[2] <= 'Z') ? p[2] - 'A' + 'a' : p[2];
+        if (c0 == 'g' && c1 == 'p' && c2 == 'u' && p[3] == ':') {
+            const char *d = p + 4;
+            if (*d < '0' || *d > '9')
+                return -1;
+            long long value = 0;
+            while (*d >= '0' && *d <= '9') {
+                value = value * 10 + (*d - '0');
+                ++d;
+            }
+            *index = value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 RAI_Model *RAI_ModelCreateTF(RAI_Backend backend, const char *devicestr, RAI_ModelOpts opts,
                              size_t ninputs, const char **inputs, size_t noutputs,
                              const char **outputs, const char *modeldef, size_t modellen,
@@ -277,6 +305,37 @@ RAI_Model *RAI_ModelCreateTF(RAI_Backend backend, const char *devicestr, RAI_Mod
         RAI_SetError(error, RAI_EMODELIMPORT, errorMessage);
         RedisModule_Free(errorMessage);
         return NULL;
+    }
+
+    if (device == RAI_DEVICE_GPU && deviceid >= 0) {
+        // The import-time default device only fills nodes that carry no
+        // explicit device annotation: a node annotated /GPU:0 keeps its
+        // annotation even when the model copy is stored as GPU:1, and TF
+        // placement would silently send it to that GPU's device 0. Scan the
+        // imported graph and reject such conflicts up front so per-GPU model
+        // copies cannot silently share a GPU.
+        TF_Operation *annotated = NULL;
+        char annotation[128] = "";
+        size_t pos = 0;
+        TF_Operation *oper;
+        while ((oper = TF_GraphNextOperation(model, &pos)) != NULL) {
+            const char *node_device = TF_OperationDevice(oper);
+            long long node_gpu = -1;
+            if (RAI_TFParseGpuDeviceIndex(node_device, &node_gpu) == 1 && node_gpu != deviceid) {
+                annotated = oper;
+                snprintf(annotation, sizeof(annotation), "%s", node_device);
+                break;
+            }
+        }
+        if (annotated != NULL) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "ERR node \"%s\" is pinned to device \"%s\" by the graph, which overrides "
+                     "the requested GPU:%lld and would defeat per-GPU isolation",
+                     TF_OperationName(annotated), annotation, (long long)deviceid);
+            RAI_SetError(error, RAI_EMODELIMPORT, msg);
+            goto cleanup;
+        }
     }
 
     for (size_t i = 0; i < ninputs; ++i) {
