@@ -230,6 +230,38 @@ TF_Tensor *RAI_TFTensorFromTensors(RAI_Tensor **tensors, size_t count) {
     return out;
 }
 
+// Parse the GPU index out of a TF device specification (e.g. "/GPU:1",
+// "/device:GPU:0", "/job:.../device:GPU:0"). TF1-era graphs may use the
+// lowercase "/gpu:0", so the match is case-insensitive. Returns 1 and sets
+// *index when a GPU index is present, 0 when the device names no GPU, and -1
+// when a GPU is named but the index is not a plain number.
+static int RAI_TFParseGpuDeviceIndex(const char *device, long long *index) {
+    if (device == NULL)
+        return 0;
+    for (const char *p = device; *p; ++p) {
+        // Only advance while at least 4 characters ("gpu:") remain, so the
+        // lookahead below never reads past the terminating null.
+        if (p[1] == '\0' || p[2] == '\0' || p[3] == '\0')
+            return 0;
+        char c0 = (*p >= 'A' && *p <= 'Z') ? *p - 'A' + 'a' : *p;
+        char c1 = (p[1] >= 'A' && p[1] <= 'Z') ? p[1] - 'A' + 'a' : p[1];
+        char c2 = (p[2] >= 'A' && p[2] <= 'Z') ? p[2] - 'A' + 'a' : p[2];
+        if (c0 == 'g' && c1 == 'p' && c2 == 'u' && p[3] == ':') {
+            const char *d = p + 4;
+            if (*d < '0' || *d > '9')
+                return -1;
+            long long value = 0;
+            while (*d >= '0' && *d <= '9') {
+                value = value * 10 + (*d - '0');
+                ++d;
+            }
+            *index = value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 RAI_Model *RAI_ModelCreateTF(RAI_Backend backend, const char *devicestr, RAI_ModelOpts opts,
                              size_t ninputs, const char **inputs, size_t noutputs,
                              const char **outputs, const char *modeldef, size_t modellen,
@@ -253,6 +285,23 @@ RAI_Model *RAI_ModelCreateTF(RAI_Backend backend, const char *devicestr, RAI_Mod
     tfbuffer->length = modellen;
     tfbuffer->data = modeldef;
 
+    if (device == RAI_DEVICE_GPU && deviceid >= 0) {
+        // Pin the imported graph to the requested GPU via the import-time
+        // default device. TF maintains a process-global virtual->physical
+        // GPU map (GpuIdManager) that is initialized once, on the first
+        // session that uses GPUs. Setting a per-session
+        // gpu_options.visible_device_list therefore cannot give different
+        // sessions different physical GPUs: the first session fixes the
+        // mapping for the whole process and every later session that
+        // requests a different GPU comes up without any GPU device at all.
+        // Importing each model copy with a default device pins its
+        // placement instead, and works for any number of per-GPU model
+        // copies hosted by the same process.
+        char pinDevice[32];
+        snprintf(pinDevice, sizeof(pinDevice), "/GPU:%lld", (long long)deviceid);
+        TF_ImportGraphDefOptionsSetDefaultDevice(options, pinDevice);
+    }
+
     TF_GraphImportGraphDef(model, tfbuffer, options, status);
 
     if (TF_GetCode(status) != TF_OK) {
@@ -260,6 +309,37 @@ RAI_Model *RAI_ModelCreateTF(RAI_Backend backend, const char *devicestr, RAI_Mod
         RAI_SetError(error, RAI_EMODELIMPORT, errorMessage);
         RedisModule_Free(errorMessage);
         return NULL;
+    }
+
+    if (device == RAI_DEVICE_GPU && deviceid >= 0) {
+        // The import-time default device only fills nodes that carry no
+        // explicit device annotation: a node annotated /GPU:0 keeps its
+        // annotation even when the model copy is stored as GPU:1, and TF
+        // placement would silently send it to that GPU's device 0. Scan the
+        // imported graph and reject such conflicts up front so per-GPU model
+        // copies cannot silently share a GPU.
+        TF_Operation *annotated = NULL;
+        char annotation[128] = "";
+        size_t pos = 0;
+        TF_Operation *oper;
+        while ((oper = TF_GraphNextOperation(model, &pos)) != NULL) {
+            const char *node_device = TF_OperationDevice(oper);
+            long long node_gpu = -1;
+            if (RAI_TFParseGpuDeviceIndex(node_device, &node_gpu) == 1 && node_gpu != deviceid) {
+                annotated = oper;
+                snprintf(annotation, sizeof(annotation), "%s", node_device);
+                break;
+            }
+        }
+        if (annotated != NULL) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "ERR node \"%s\" is pinned to device \"%s\" by the graph, which overrides "
+                     "the requested GPU:%lld and would defeat per-GPU isolation",
+                     TF_OperationName(annotated), annotation, (long long)deviceid);
+            RAI_SetError(error, RAI_EMODELIMPORT, msg);
+            goto cleanup;
+        }
     }
 
     for (size_t i = 0; i < ninputs; ++i) {
@@ -335,19 +415,18 @@ RAI_Model *RAI_ModelCreateTF(RAI_Backend backend, const char *devicestr, RAI_Mod
             }
         }
     } else if (device == RAI_DEVICE_GPU) {
-        if (deviceid == -1) {
-            // Set
-            // config.gpu_options.allow_growth = True
-            uint8_t config[4] = {0x32, 0x02, 0x20, 0x01};
-            TF_SetConfig(sessionOptions, (void *)config, 4, optionsStatus);
-        } else {
-            // Set
-            // config.gpu_options.allow_growth = True
-            // config.gpu_options.visible_device_list = '<deviceid>'
-            uint8_t config[7] = {0x32, 0x05, 0x20, 0x01, 0x2a, 0x01, 0x30};
-            config[6] += (uint8_t)deviceid;
-            TF_SetConfig(sessionOptions, (void *)config, 7, optionsStatus);
-        }
+        // Set
+        // config.gpu_options.allow_growth = True
+        // NOTE: gpu_options.visible_device_list is deliberately NOT set for
+        // indexed GPU devices. It is applied to the process-global
+        // virtual->physical GPU map that is written once (by the first GPU
+        // session in the process) and never updated, so a second session
+        // with a different visible device list ends up with no GPU at all
+        // ("ERR GPU requested but TF couldn't find CUDA"). Per-GPU pinning
+        // is done at graph-import time via
+        // TF_ImportGraphDefOptionsSetDefaultDevice instead.
+        uint8_t config[4] = {0x32, 0x02, 0x20, 0x01};
+        TF_SetConfig(sessionOptions, (void *)config, 4, optionsStatus);
     }
 
     if (TF_GetCode(optionsStatus) != TF_OK) {
@@ -363,20 +442,35 @@ RAI_Model *RAI_ModelCreateTF(RAI_Backend backend, const char *devicestr, RAI_Mod
     TF_Status *deviceListStatus = TF_NewStatus();
     TF_DeviceList *deviceList = TF_SessionListDevices(session, deviceListStatus);
     const int num_devices = TF_DeviceListCount(deviceList);
-    int foundNoGPU = 1;
+    int num_gpus = 0;
     for (int i = 0; i < num_devices; ++i) {
         const char *device_type = TF_DeviceListType(deviceList, i, deviceListStatus);
-        int cmp = strcmp(device_type, "GPU");
-        if (cmp == 0) {
-            foundNoGPU = 0;
-            break;
+        if (strcmp(device_type, "GPU") == 0) {
+            num_gpus++;
         }
     }
-    if (foundNoGPU == 1 && device == RAI_DEVICE_GPU) {
-        RAI_SetError(error, RAI_EMODELCREATE, "ERR GPU requested but TF couldn't find CUDA");
-        TF_DeleteDeviceList(deviceList);
-        TF_DeleteStatus(deviceListStatus);
-        goto cleanup;
+    if (device == RAI_DEVICE_GPU) {
+        if (num_gpus == 0) {
+            RAI_SetError(error, RAI_EMODELCREATE, "ERR GPU requested but TF couldn't find CUDA");
+            TF_DeleteDeviceList(deviceList);
+            TF_DeleteStatus(deviceListStatus);
+            goto cleanup;
+        }
+        // With visible_device_list removed from the session config, every
+        // session sees all GPUs of the process, so an out-of-range device
+        // index would only surface later (as a TF placement failure on the
+        // first AI.MODELEXECUTE). Reject it here, at model creation, with a
+        // message that names the actual problem.
+        if (deviceid >= 0 && deviceid >= num_gpus) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "ERR GPU device %lld requested but only %d GPU(s) are available",
+                     (long long)deviceid, num_gpus);
+            RAI_SetError(error, RAI_EMODELCREATE, msg);
+            TF_DeleteDeviceList(deviceList);
+            TF_DeleteStatus(deviceListStatus);
+            goto cleanup;
+        }
     }
     TF_DeleteDeviceList(deviceList);
     TF_DeleteStatus(deviceListStatus);
@@ -428,6 +522,12 @@ cleanup:
         TF_DeleteStatus(status);
     if (sessionOptions)
         TF_DeleteSessionOptions(sessionOptions);
+    if (session) {
+        TF_Status *closeStatus = TF_NewStatus();
+        TF_CloseSession(session, closeStatus);
+        TF_DeleteSession(session, closeStatus);
+        TF_DeleteStatus(closeStatus);
+    }
     if (sessionStatus)
         TF_DeleteStatus(sessionStatus);
     return NULL;
